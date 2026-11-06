@@ -244,23 +244,182 @@ func respell(_ chord: String, flats: Bool) -> String {
     }.joined(separator: "/")
 }
 
-// Estimate the key from chord tones weighted by duration: the major key (standing for its relative minor too)
-// whose scale covers the most, ties going to the one with fewer accidentals.
-func estimateMajorKey(_ chords: [(name: String, weight: Double)]) -> Int? {
+func isMinorQuality(_ quality: Substring) -> Bool {
+    quality.hasPrefix("m") && !quality.hasPrefix("maj") || quality.hasPrefix("dim")
+}
+
+// Duration-weighted pitch classes of the chord tones (root, third, fifth).
+func chordToneWeights(_ chords: [(name: String, weight: Double)]) -> [Double] {
     var w = [Double](repeating: 0, count: 12)
     for (name, weight) in chords {
         guard let (root, quality) = parseRoot(Substring(name)) else { continue }
-        let minor = quality.hasPrefix("m") && !quality.hasPrefix("maj") || quality.hasPrefix("dim")
         let fifth = quality.hasPrefix("dim") || quality.hasPrefix("m7b5") ? 6 : quality.hasPrefix("aug") ? 8 : 7
-        for interval in [0, minor ? 3 : 4, fifth] { w[(root + interval) % 12] += weight }
+        for interval in [0, isMinorQuality(quality) ? 3 : 4, fifth] { w[(root + interval) % 12] += weight }
     }
+    return w
+}
+
+let majorScale = [0, 2, 4, 5, 7, 9, 11]
+
+// How much of the chord tones the major scale on this tonic (or its relative minor) covers, from 0 to 1.
+func keyFit(_ weights: [Double], majorKey: Int) -> Double {
+    let total = weights.reduce(0, +)
+    return total > 0 ? majorScale.reduce(0) { $0 + weights[(majorKey + $1) % 12] } / total : 0
+}
+
+// Estimate the key from chord tones weighted by duration: the major key (standing for its relative minor too)
+// whose scale covers the most, ties going to the one with fewer accidentals.
+func estimateMajorKey(_ chords: [(name: String, weight: Double)]) -> Int? {
+    let w = chordToneWeights(chords)
     guard w.contains(where: { $0 > 0 }) else { return nil }
     let accidentals = [0, 5, 2, 3, 4, 1, 6, 1, 4, 3, 2, 5]
     return (0..<12).max { a, b in
-        let sa = [0, 2, 4, 5, 7, 9, 11].reduce(0) { $0 + w[(a + $1) % 12] }
-        let sb = [0, 2, 4, 5, 7, 9, 11].reduce(0) { $0 + w[(b + $1) % 12] }
+        let sa = keyFit(w, majorKey: a), sb = keyFit(w, majorKey: b)
         return sa != sb ? sa < sb : accidentals[a] > accidentals[b]
     }
+}
+
+struct MusicKey: Hashable {
+    let tonic: Int
+    let minor: Bool
+
+    var majorKey: Int { minor ? (tonic + 3) % 12 : tonic }
+    var root: String { scaleRootName(tonic, scale: minor ? "natural minor" : "major") }
+    var name: String { "\(root) \(minor ? "minor" : "major")" }
+    // The usual shorthand, with real accidentals: upper case for major, lower case for minor ("C", "f♯").
+    var shortName: String {
+        let r = accidentals(root)
+        return minor ? r.prefix(1).lowercased() + r.dropFirst() : r
+    }
+}
+
+// The major key the chords fit, then whether they center on its tonic or on its relative minor: which of the two
+// tonic chords sounds longer, counting the first and last chord of each block extra (sections tend to start and end
+// on the tonic), and the minor key's major V (E in A minor) as pointing at the minor.
+func estimateKey(_ blocks: [[(name: String, weight: Double)]]) -> MusicKey? {
+    let chords = blocks.flatMap { $0 }
+    guard let major = estimateMajorKey(chords) else { return nil }
+    let minor = (major + 9) % 12
+    let bonus = chords.reduce(0) { $0 + $1.weight } / Double(max(chords.count, 1))
+    var majorScore = 0.0, minorScore = 0.0
+    for block in blocks {
+        for (i, chord) in block.enumerated() {
+            guard let (root, quality) = parseRoot(Substring(chord.name)) else { continue }
+            let weight = chord.weight + (i == 0 || i == block.count - 1 ? bonus : 0)
+            let isMinor = isMinorQuality(quality)
+            if root == major, !isMinor { majorScore += weight }
+            if root == minor, isMinor { minorScore += weight }
+            if root == (minor + 7) % 12, !isMinor { minorScore += chord.weight / 2 }
+        }
+    }
+    return minorScore > majorScore ? MusicKey(tonic: minor, minor: true) : MusicKey(tonic: major, minor: false)
+}
+
+// A stretch of the song in one key, with the chords played in it (in caged's chord codes, see cagedChord).
+struct KeyRegion {
+    let key: MusicKey
+    var chords: [String]
+}
+
+// The song's key, and any stretch in another key: a block (section, or half a minute of audio) gets a key of its own
+// only when the song's key clearly does not fit it and another key does, and a run of such blocks only counts as a
+// key change when it lasts `minShare` of the song; shorter ones are borrowed chords or misheard audio. Only real
+// `sections` say anything with their first and last chords.
+func keyRegions(_ blocks: [(chords: [(name: String, weight: Double)], codes: [String])], sections: Bool, minShare: Double) -> [KeyRegion] {
+    let chords = blocks.map { $0.chords }
+    guard let overall = estimateKey(sections ? chords : [chords.flatMap { $0 }]) else { return [] }
+    let keys = blocks.map { block -> MusicKey in
+        let w = chordToneWeights(block.chords)
+        let overallFit = keyFit(w, majorKey: overall.majorKey)
+        guard overallFit < 0.85, let own = estimateKey([block.chords]) else { return overall }
+        let ownFit = keyFit(w, majorKey: own.majorKey)
+        return ownFit >= 0.9 && ownFit - overallFit >= 0.2 ? own : overall
+    }
+    let total = blocks.reduce(0) { $0 + $1.chords.reduce(0) { $0 + $1.weight } }
+    var runs: [(key: MusicKey, blocks: [Int])] = []
+    for (i, key) in keys.enumerated() {
+        if runs.last?.key == key { runs[runs.count - 1].blocks.append(i) } else { runs.append((key, [i])) }
+    }
+    var regions: [KeyRegion] = []
+    for run in runs {
+        let weight = run.blocks.reduce(0) { $0 + blocks[$1].chords.reduce(0) { $0 + $1.weight } }
+        let key = weight >= minShare * total ? run.key : overall
+        let codes = run.blocks.flatMap { blocks[$0].codes }
+        if regions.last?.key == key { regions[regions.count - 1].chords += codes } else { regions.append(KeyRegion(key: key, chords: codes)) }
+    }
+    return regions
+}
+
+// The keys in the order the song first plays them, each with the chords to practice over: the main loop of
+// everything played in that key, or its first chords when nothing loops.
+func practiceCharts(_ regions: [KeyRegion]) -> [(key: MusicKey, chords: [String])] {
+    var keys: [MusicKey] = []
+    for region in regions where !keys.contains(region.key) { keys.append(region.key) }
+    return keys.map { key in
+        let seq = dedupe(regions.filter { $0.key == key }.flatMap { $0.chords })
+        return (key, mainLoop(seq) ?? Array(seq.prefix(8)))
+    }
+}
+
+// A chord as caged's Practice panel writes it: an ASCII flat root and one of the chord types its band plays
+// (maj is empty, m, 7, m7, maj7, 6, m6, 9, 13, 7#9, 7b9, dim7). Slash basses are dropped and other chords
+// played as the nearest of those: sus and add chords as major, half-diminished as m7.
+func cagedChord(_ name: String) -> String? {
+    let ascii = name.replacingOccurrences(of: "♯", with: "#").replacingOccurrences(of: "♭", with: "b")
+    guard let chord = ascii.split(separator: "/").first, let (root, rest) = parseRoot(chord) else { return nil }
+    let q = String(rest)
+    let quality: String
+    if q.hasPrefix("maj") || q.hasPrefix("M") || q.hasPrefix("Δ") {
+        quality = q.contains("7") || q.contains("9") || q.contains("13") || q.hasPrefix("Δ") ? "maj7" : ""
+    } else if q.hasPrefix("dim") || q.hasPrefix("°") {
+        quality = "dim7"
+    } else if q.hasPrefix("m") {
+        let r = q.dropFirst(q.hasPrefix("min") ? 3 : 1)
+        quality = r.hasPrefix("6") ? "m6" : r.hasPrefix("7") || r.hasPrefix("9") || r.hasPrefix("11") ? "m7" : "m"
+    } else if q.hasPrefix("7#9") {
+        quality = "7#9"
+    } else if q.hasPrefix("7b9") {
+        quality = "7b9"
+    } else if q.hasPrefix("13") {
+        quality = "13"
+    } else if q.hasPrefix("9") {
+        quality = "9"
+    } else if q.hasPrefix("7") || q.hasPrefix("11") {
+        quality = "7"
+    } else if q.hasPrefix("6") {
+        quality = "6"
+    } else {
+        quality = ""
+    }
+    return flatNames[root] + quality
+}
+
+func transpose(_ chord: String, by semitones: Int) -> String {
+    chord.split(separator: "/", omittingEmptySubsequences: false).map { part in
+        guard let (pc, rest) = parseRoot(part) else { return String(part) }
+        return flatNames[(pc + semitones) % 12] + rest
+    }.joined(separator: "/")
+}
+
+// A link to https://boxed.github.io/caged/ showing the key's scale, with the Practice panel open (`practice=1`)
+// on the chart in the key (`key`, `chart`). The tempo is left to the panel: practice usually goes slower than
+// the record.
+func cagedURL(key: MusicKey, chords: [String]) -> URL? {
+    let roots = ["C", "Cs", "D", "Ds", "E", "F", "Fs", "G", "Gs", "A", "As", "B"]
+    // A chord as caged's URL writes it: a sharp root, and ♯ in the chord type, as `s` (Cs, Fsm7, A7s9).
+    let chart = chords.prefix(16).compactMap { code -> String? in
+        guard let (root, rest) = parseRoot(Substring(code)) else { return nil }
+        return roots[root] + rest.replacingOccurrences(of: "#", with: "s")
+    }
+    var comps = URLComponents(string: "https://boxed.github.io/caged/")!
+    comps.queryItems = [
+        URLQueryItem(name: "root", value: roots[key.tonic]),
+        URLQueryItem(name: "scale", value: key.minor ? "aeolian" : "ionian"),
+        URLQueryItem(name: "practice", value: "1"),
+        URLQueryItem(name: "key", value: roots[key.tonic]),
+        URLQueryItem(name: "chart", value: chart.joined(separator: "-")),
+    ]
+    return comps.url
 }
 
 // Smaller scales first: when two cover the notes equally well, the simpler explanation wins.
@@ -717,18 +876,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return audioChords.flatMap { mainLoop($0.spelledSequence) }
     }
 
-    // The pick means there are tabs; the text is the main chord loop, or "…" while listening to the song.
+    // The fret of the capo, by which the chord sheet's shapes sound higher than written.
+    var capoFret: Int {
+        guard let capo = chordSheet?.capo, let r = capo.range(of: #"\d+"#, options: .regularExpression) else { return 0 }
+        return Int(capo[r]) ?? 0
+    }
+
+    // The song's keys as it sounds (a chord sheet's shapes moved up by the capo), from the chord sheet's sections
+    // or from half-minute stretches of the recognized chords.
+    var regions: [KeyRegion] {
+        if let chordSheet {
+            let capo = capoFret
+            return keyRegions(chordSheet.sections.map { section in
+                let chords = section.chords.map { transpose($0, by: capo) }
+                return (chords.map { ($0, 1.0) }, chords.compactMap(cagedChord))
+            }, sections: true, minShare: 0.1)
+        }
+        var blocks: [(chords: [(name: String, weight: Double)], codes: [String])] = []
+        var blockStart = -Double.infinity
+        for segment in audioChords?.segments ?? [] {
+            guard segment.count == 4, case .number(let start) = segment[0], case .number(let end) = segment[1],
+                  case .text(let name) = segment[2], case .text(let simple) = segment[3] else { continue }
+            if start >= blockStart + 30 {
+                blocks.append(([], []))
+                blockStart = start
+            }
+            blocks[blocks.count - 1].chords.append((name, end - start))
+            if end - start >= 0.6, let code = cagedChord(simple) { blocks[blocks.count - 1].codes.append(code) }
+        }
+        return keyRegions(blocks, sections: false, minShare: 0.2)
+    }
+
+    var keys: [MusicKey] { practiceCharts(regions).map { $0.key } }
+
+    // The pick means there are tabs; the text is the song's key (or keys), or "…" while listening to the song.
     func refresh() {
         let button = statusItem.button!
         button.image = tabsURL != nil ? pickImage() : nil
-        let text = loop.map { accidentals($0.joined(separator: " ")) } ?? (analyzing ? "…" : "")
+        let names = keys.map { $0.shortName }
+        let text = names.isEmpty ? (analyzing ? "…" : "") : names.joined(separator: ", ")
         button.title = button.image != nil && !text.isEmpty ? " " + text : text
         var tooltip: [String] = []
         if let songsterrTitle { tooltip.append("\(songsterrTitle) on Songsterr") }
         if let capo = chordSheet?.capo { tooltip.append("Capo \(capo)") }
+        if let loop { tooltip.append("Main loop: \(accidentals(loop.joined(separator: " ")))") }
         if let overall = scales?.overall { tooltip.append("Scale: \(accidentals(overall))") }
         if analyzing { tooltip.append("Working out the chords from the audio…") }
-        if chordSheet == nil, loop != nil { tooltip.append("Chords recognized from the audio") }
+        if chordSheet == nil, !names.isEmpty { tooltip.append("Key worked out from chords recognized in the audio") }
         button.toolTip = tooltip.isEmpty ? nil : tooltip.joined(separator: "\n")
         statusItem.length = tabsURL != nil || !text.isEmpty ? NSStatusItem.variableLength : 0
     }
@@ -775,6 +969,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if tabsURL != nil { menu.addItem(menuItem("Open Tabs", #selector(openTabs))) }
         if chordsURL != nil { menu.addItem(menuItem("Open Chords", #selector(openChords))) }
         if chordSheet == nil, audioChords?.video != nil { menu.addItem(menuItem("Open Analyzed Video", #selector(openVideo))) }
+        for chart in practiceCharts(regions) where !chart.chords.isEmpty {
+            guard let url = cagedURL(key: chart.key, chords: chart.chords) else { continue }
+            let chords = chart.chords.map { accidentals(respell($0, flats: keyUsesFlats(chart.key.majorKey))) }
+            let item = menuItem("Practice in \(accidentals(chart.key.name)): \(chords.joined(separator: " "))", #selector(openCaged(_:)))
+            item.representedObject = url
+            menu.addItem(item)
+        }
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         return menu
@@ -786,6 +987,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func openChords() {
         if let url = chordsURL { NSWorkspace.shared.open(url) }
+    }
+
+    @objc func openCaged(_ sender: NSMenuItem) {
+        if let url = sender.representedObject as? URL { NSWorkspace.shared.open(url) }
     }
 
     @objc func openVideo() {
