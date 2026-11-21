@@ -261,11 +261,14 @@ func chordToneWeights(_ chords: [(name: String, weight: Double)]) -> [Double] {
 
 let majorScale = [0, 2, 4, 5, 7, 9, 11]
 
-// How much of the chord tones the major scale on this tonic (or its relative minor) covers, from 0 to 1.
-func keyFit(_ weights: [Double], majorKey: Int) -> Double {
+// How much of the chord tones the scale on this root covers, from 0 to 1.
+func scaleFit(_ weights: [Double], root: Int, intervals: [Int]) -> Double {
     let total = weights.reduce(0, +)
-    return total > 0 ? majorScale.reduce(0) { $0 + weights[(majorKey + $1) % 12] } / total : 0
+    return total > 0 ? intervals.reduce(0) { $0 + weights[(root + $1) % 12] } / total : 0
 }
+
+// How much of the chord tones the major scale on this tonic (or its relative minor) covers, from 0 to 1.
+func keyFit(_ weights: [Double], majorKey: Int) -> Double { scaleFit(weights, root: majorKey, intervals: majorScale) }
 
 // Estimate the key from chord tones weighted by duration: the major key (standing for its relative minor too)
 // whose scale covers the most, ties going to the one with fewer accidentals.
@@ -279,40 +282,79 @@ func estimateMajorKey(_ chords: [(name: String, weight: Double)]) -> Int? {
     }
 }
 
+// A key: its tonic and its scale, one of the seven-note scales in `scales` ("major", "natural minor", "dorian", ...).
 struct MusicKey: Hashable {
     let tonic: Int
-    let minor: Bool
+    let mode: String
 
-    var majorKey: Int { minor ? (tonic + 3) % 12 : tonic }
-    var root: String { scaleRootName(tonic, scale: minor ? "natural minor" : "major") }
-    var name: String { "\(root) \(minor ? "minor" : "major")" }
-    // The usual shorthand, with real accidentals: upper case for major, lower case for minor ("C", "f♯").
+    private var scale: (name: String, intervals: [Int], parent: Int) { scales.first { $0.name == mode }! }
+    var majorKey: Int { (tonic + scale.parent) % 12 }
+    var root: String { scaleRootName(tonic, scale: mode) }
+    var name: String { "\(root) \(mode == "natural minor" ? "minor" : mode)" }
+    // The usual shorthand, with real accidentals: upper case for major, lower case for minor ("C", "f♯"); other
+    // modes are written out ("G mixolydian").
     var shortName: String {
         let r = accidentals(root)
-        return minor ? r.prefix(1).lowercased() + r.dropFirst() : r
+        switch mode {
+        case "major": return r
+        case "natural minor": return r.prefix(1).lowercased() + r.dropFirst()
+        default: return "\(r) \(mode)"
+        }
     }
+    // The scale's name in caged's URLs.
+    var cagedScale: String {
+        ["major": "ionian", "natural minor": "aeolian", "harmonic minor": "harmonic-minor", "phrygian dominant": "phrygian-dominant"][mode] ?? mode
+    }
+
+    // How much of the chord tones the key's scale covers, from 0 to 1.
+    func fit(_ weights: [Double]) -> Double { scaleFit(weights, root: tonic, intervals: scale.intervals) }
 }
 
-// The major key the chords fit, then whether they center on its tonic or on its relative minor: which of the two
-// tonic chords sounds longer, counting the first and last chord of each block extra (sections tend to start and end
-// on the tonic), and the minor key's major V (E in A minor) as pointing at the minor.
+// The scale the chords fit, then the root they center on: how long chords on it sound, counting the first and last
+// chord of each block extra since sections tend to start and end on the tonic. Chord quality is left out, since
+// recognized power chords come out as major.
+// Usually the scale is a major key, and the center its tonic or its relative minor, where the minor key's major V (E
+// in A minor) also points at the minor. Another degree makes it a mode (G mixolydian when C major's chords center on
+// G), but only when it clearly wins, since songs dwell on their IV and V too; lydian and phrygian are rare enough to
+// need even more. A major tonic (mixolydian, lydian) still gives way to a minor chord on the relative minor or the
+// dorian degree that sounds a good share of its length: loops like Am G F G (A minor) or Cm E♭ F (C dorian) dwell on
+// the major chord, while real mixolydian songs (G F C) hardly use minor chords. When the chords fit harmonic minor clearly better (the raised seventh, G♯ in A minor, and hardly
+// the natural one), it is that, or phrygian dominant when the minor key's V is the center.
 func estimateKey(_ blocks: [[(name: String, weight: Double)]]) -> MusicKey? {
     let chords = blocks.flatMap { $0 }
     guard let major = estimateMajorKey(chords) else { return nil }
-    let minor = (major + 9) % 12
     let bonus = chords.reduce(0) { $0 + $1.weight } / Double(max(chords.count, 1))
-    var majorScore = 0.0, minorScore = 0.0
+    var score = [Double](repeating: 0, count: 12), majorChords = score, minorChords = score
     for block in blocks {
         for (i, chord) in block.enumerated() {
             guard let (root, quality) = parseRoot(Substring(chord.name)) else { continue }
             let weight = chord.weight + (i == 0 || i == block.count - 1 ? bonus : 0)
-            let isMinor = isMinorQuality(quality)
-            if root == major, !isMinor { majorScore += weight }
-            if root == minor, isMinor { minorScore += weight }
-            if root == (minor + 7) % 12, !isMinor { minorScore += chord.weight / 2 }
+            score[root] += weight
+            if isMinorQuality(quality) { minorChords[root] += weight } else { majorChords[root] += chord.weight }
         }
     }
-    return minorScore > majorScore ? MusicKey(tonic: minor, minor: true) : MusicKey(tonic: major, minor: false)
+
+    let w = chordToneWeights(chords)
+    let harmonic = (0..<12).map { MusicKey(tonic: $0, mode: "harmonic minor") }.max { $0.fit(w) < $1.fit(w) }!
+    if harmonic.fit(w) >= keyFit(w, majorKey: major) + 0.05 {
+        let dominant = (harmonic.tonic + 7) % 12
+        return score[dominant] > 1.5 * score[harmonic.tonic] ? MusicKey(tonic: dominant, mode: "phrygian dominant") : harmonic
+    }
+
+    let minor = (major + 9) % 12
+    let majorScore = score[major], minorScore = score[minor] + majorChords[(minor + 7) % 12] / 2
+    var key = minorScore > majorScore ? MusicKey(tonic: minor, mode: "natural minor") : MusicKey(tonic: major, mode: "major")
+    var best = 0.0
+    for (degree, mode, margin) in [(2, "dorian", 1.5), (4, "phrygian", 2.5), (5, "lydian", 2.5), (7, "mixolydian", 1.5)] {
+        let tonic = (major + degree) % 12
+        if score[tonic] > margin * max(majorScore, minorScore), score[tonic] > best { (best, key) = (score[tonic], MusicKey(tonic: tonic, mode: mode)) }
+    }
+    if key.mode == "mixolydian" || key.mode == "lydian" {
+        let rival = [MusicKey(tonic: minor, mode: "natural minor"), MusicKey(tonic: (major + 2) % 12, mode: "dorian")]
+            .max { minorChords[$0.tonic] < minorChords[$1.tonic] }!
+        if minorChords[rival.tonic] >= 0.4 * best { return rival }
+    }
+    return key
 }
 
 // A stretch of the song in one key, with the chords played in it (in caged's chord codes, see cagedChord).
@@ -330,9 +372,9 @@ func keyRegions(_ blocks: [(chords: [(name: String, weight: Double)], codes: [St
     guard let overall = estimateKey(sections ? chords : [chords.flatMap { $0 }]) else { return [] }
     let keys = blocks.map { block -> MusicKey in
         let w = chordToneWeights(block.chords)
-        let overallFit = keyFit(w, majorKey: overall.majorKey)
+        let overallFit = overall.fit(w)
         guard overallFit < 0.85, let own = estimateKey([block.chords]) else { return overall }
-        let ownFit = keyFit(w, majorKey: own.majorKey)
+        let ownFit = own.fit(w)
         return ownFit >= 0.9 && ownFit - overallFit >= 0.2 ? own : overall
     }
     let total = blocks.reduce(0) { $0 + $1.chords.reduce(0) { $0 + $1.weight } }
@@ -414,7 +456,7 @@ func cagedURL(key: MusicKey, chords: [String]) -> URL? {
     var comps = URLComponents(string: "https://boxed.github.io/caged/")!
     comps.queryItems = [
         URLQueryItem(name: "root", value: roots[key.tonic]),
-        URLQueryItem(name: "scale", value: key.minor ? "aeolian" : "ionian"),
+        URLQueryItem(name: "scale", value: key.cagedScale),
         URLQueryItem(name: "practice", value: "1"),
         URLQueryItem(name: "key", value: roots[key.tonic]),
         URLQueryItem(name: "chart", value: chart.joined(separator: "-")),
