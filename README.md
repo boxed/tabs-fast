@@ -56,3 +56,7 @@ This needs the Xcode command line tools. The script clones BTC into `vendor/` an
 
 The icon is drawn by `icon/make_icon.swift`; to regenerate it, run `swift icon/make_icon.swift OUT_DIR` and pack the
 PNGs into `icon/AppIcon.icns` with `iconutil`.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The bundled BTC model and code are MIT licensed too, by Jonggwon Park.
