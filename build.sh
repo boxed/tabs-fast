@@ -13,6 +13,7 @@ APP=build/TabsFast.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/analyzer/btc/utils"
 cp Info.plist "$APP/Contents/"
+cp icon/AppIcon.icns "$APP/Contents/Resources/"
 swiftc -O -swift-version 5 -o "$APP/Contents/MacOS/TabsFast" Sources/main.swift
 
 # The analyzer plus the parts of BTC needed for inference with the large-vocabulary model.
